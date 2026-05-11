@@ -1,6 +1,2 @@
-data/
-raw/
-Images/
-*.jpg
-*.png
-*.jpeg
+data/raw/Images/
+*.zip
