@@ -3,7 +3,12 @@ import os
 import torch
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
-from torchvision import transforms
+import torchvision.transforms as transforms
+
+from models.encoder import ImageEncoder
+from models.decoder import CaptionDecoder
+import torch.nn as nn
+import torch.optim as optim
 
 
 # -------- Load data --------
@@ -13,8 +18,8 @@ with open("data/processed/train_pairs.pkl", "rb") as f:
 with open("data/processed/val_pairs.pkl", "rb") as f:
     val_pairs = pickle.load(f)
 
-print(len(train_pairs))
-print(train_pairs[0])
+print("Train size:", len(train_pairs))
+print("Sample:", train_pairs[0])
 
 
 # -------- Dataset --------
@@ -36,23 +41,95 @@ class FlickrDataset(Dataset):
         if self.transform:
             image = self.transform(image)
 
-        caption = torch.tensor(caption)
+        caption = torch.tensor(caption, dtype=torch.long)
 
         return image, caption
 
 
-# -------- DataLoader --------
+# -------- Collate Function --------
+def collate_fn(batch):
+    images, captions = zip(*batch)
+
+    images = torch.stack(images, 0)
+
+    lengths = [len(cap) for cap in captions]
+    max_len = max(lengths)
+
+    padded = torch.zeros(len(captions), max_len, dtype=torch.long)
+
+    for i, cap in enumerate(captions):
+        padded[i, :len(cap)] = cap
+
+    return images, padded, torch.tensor(lengths)
+
+
+# -------- Transform --------
 transform = transforms.Compose([
     transforms.Resize((224, 224)),
-    transforms.ToTensor()
+    transforms.ToTensor(),
+    transforms.Normalize(
+        mean=[0.485, 0.456, 0.406],
+        std =[0.229, 0.224, 0.225]
+    )
 ])
 
+
+# -------- DataLoader --------
 train_dataset = FlickrDataset("data/raw/Images", train_pairs, transform)
-train_loader = DataLoader(train_dataset, batch_size=32, shuffle=True)
+
+train_loader = DataLoader(
+    train_dataset,
+    batch_size=32,
+    shuffle=True,
+    collate_fn=collate_fn
+)
 
 
-# -------- Test --------
-for imgs, caps in train_loader:
-    print(imgs.shape)
-    print(caps.shape)
-    break
+# -------- Model Setup --------
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+embed_dim = 256
+hidden_dim = 512
+
+# ⚠️ replace later with len(vocab)
+vocab_size = 5000  
+
+encoder = ImageEncoder(embed_dim).to(device)
+decoder = CaptionDecoder(embed_dim, hidden_dim, vocab_size).to(device)
+
+criterion = nn.CrossEntropyLoss(ignore_index=0)
+optimizer = optim.Adam(decoder.parameters(), lr=1e-4)
+
+
+# -------- Training --------
+num_epochs = 2
+
+for epoch in range(num_epochs):
+    for imgs, caps, lengths in train_loader:
+
+        imgs = imgs.to(device)
+        caps = caps.to(device)
+
+        # Forward pass
+        features = encoder(imgs)               # (B, 256)
+        outputs = decoder(features, caps)      # (B, seq_len+1, vocab)
+
+        # Targets (shifted)
+        targets = caps[:, 1:]                  # (B, seq_len)
+
+        # 🔥 FIX: match sequence lengths properly
+        outputs = outputs[:, :targets.size(1), :]
+
+        # Flatten for loss
+        outputs = outputs.reshape(-1, vocab_size)
+        targets = targets.reshape(-1)
+
+        # Loss
+        loss = criterion(outputs, targets)
+
+        # Backprop
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    print(f"Epoch [{epoch+1}/{num_epochs}] Loss: {loss.item():.4f}")
