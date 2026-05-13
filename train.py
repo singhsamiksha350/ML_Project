@@ -91,7 +91,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 embed_dim = 256
 hidden_dim = 512
 
-# ⚠️ replace later with len(vocab)
+# replace later with len(vocab)
 vocab_size = 5000  
 
 encoder = ImageEncoder(embed_dim).to(device)
@@ -117,7 +117,7 @@ for epoch in range(num_epochs):
         # Targets (shifted)
         targets = caps[:, 1:]                  # (B, seq_len)
 
-        # 🔥 FIX: match sequence lengths properly
+        # FIX: match sequence lengths properly
         outputs = outputs[:, :targets.size(1), :]
 
         # Flatten for loss
