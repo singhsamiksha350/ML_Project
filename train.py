@@ -7,8 +7,10 @@ import torchvision.transforms as transforms
 
 from models.encoder import ImageEncoder
 from models.decoder import CaptionDecoder
+
 import torch.nn as nn
 import torch.optim as optim
+from torch.nn.utils.rnn import pack_padded_sequence
 
 
 # -------- Load data --------
@@ -60,7 +62,7 @@ def collate_fn(batch):
     for i, cap in enumerate(captions):
         padded[i, :len(cap)] = cap
 
-    return images, padded, torch.tensor(lengths)
+    return images, padded, lengths   # 👈 keep lengths as list
 
 
 # -------- Transform --------
@@ -90,39 +92,47 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 embed_dim = 256
 hidden_dim = 512
-
-# replace later with len(vocab)
-vocab_size = 5000  
+vocab_size = 5000   # replace later with real vocab size
 
 encoder = ImageEncoder(embed_dim).to(device)
 decoder = CaptionDecoder(embed_dim, hidden_dim, vocab_size).to(device)
 
 criterion = nn.CrossEntropyLoss(ignore_index=0)
-optimizer = optim.Adam(decoder.parameters(), lr=1e-4)
+
+optimizer = optim.Adam(
+    list(decoder.parameters()) + list(encoder.projector.parameters()),
+    lr=1e-4
+)
 
 
 # -------- Training --------
-num_epochs = 2
+num_epochs = 10
 
 for epoch in range(num_epochs):
+    encoder.train()
+    decoder.train()
+
+    total_loss = 0
+
     for imgs, caps, lengths in train_loader:
 
         imgs = imgs.to(device)
         caps = caps.to(device)
 
         # Forward pass
-        features = encoder(imgs)               # (B, 256)
-        outputs = decoder(features, caps)      # (B, seq_len+1, vocab)
+        features = encoder(imgs)                     # (B, 256)
+        outputs = decoder(features, caps, lengths)   # packed output
 
         # Targets (shifted)
-        targets = caps[:, 1:]                  # (B, seq_len)
+        targets = caps[:, 1:]
 
-        # FIX: match sequence lengths properly
-        outputs = outputs[:, :targets.size(1), :]
-
-        # Flatten for loss
-        outputs = outputs.reshape(-1, vocab_size)
-        targets = targets.reshape(-1)
+        # Pack targets
+        targets = pack_padded_sequence(
+            targets,
+            [l - 1 for l in lengths],   # match decoder
+            batch_first=True,
+            enforce_sorted=False
+        )[0]
 
         # Loss
         loss = criterion(outputs, targets)
@@ -132,4 +142,17 @@ for epoch in range(num_epochs):
         loss.backward()
         optimizer.step()
 
-    print(f"Epoch [{epoch+1}/{num_epochs}] Loss: {loss.item():.4f}")
+        total_loss += loss.item()
+
+    avg_loss = total_loss / len(train_loader)
+
+    print(f"Epoch [{epoch+1}/{num_epochs}] Loss: {avg_loss:.4f}")
+
+
+# -------- Save model --------
+torch.save({
+    'encoder': encoder.state_dict(),
+    'decoder': decoder.state_dict()
+}, "model.pth")
+
+print("Model saved!")

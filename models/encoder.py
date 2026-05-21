@@ -18,24 +18,24 @@ class ImageEncoder(nn.Module):
         """
         super(ImageEncoder, self).__init__()
 
-        # Load pretrained EfficientNet-B0 (FIXED)
+        # Load pretrained EfficientNet-B0
         efficientnet = models.efficientnet_b0(
             weights=EfficientNet_B0_Weights.IMAGENET1K_V1
         )
 
-        # Use feature extractor properly (FIXED)
+        # Feature extractor
         self.backbone = efficientnet.features
 
-        # Pooling layer (explicit now)
+        # Pooling layer
         self.pool = nn.AdaptiveAvgPool2d((1, 1))
 
-        # Projection layer
+        # Projection head
         self.projector = nn.Linear(1280, embed_dim)
-        self.bn        = nn.BatchNorm1d(embed_dim)   # ADDED
+        self.bn        = nn.BatchNorm1d(embed_dim)
         self.relu      = nn.ReLU()
         self.dropout   = nn.Dropout(0.3)
 
-        # Freeze backbone
+        # Freeze backbone weights
         for param in self.backbone.parameters():
             param.requires_grad = False
 
@@ -47,17 +47,16 @@ class ImageEncoder(nn.Module):
             features: (batch, embed_dim)
         """
 
-        # Extract features
-        with torch.no_grad():
-            features = self.backbone(images)   # (B, 1280, H, W)
+        # 🔥 FIX: removed torch.no_grad()
+        features = self.backbone(images)   # (B, 1280, H, W)
 
         # Pool → vector
-        features = self.pool(features)         # (B, 1280, 1, 1)
+        features = self.pool(features)     # (B, 1280, 1, 1)
         features = features.view(features.size(0), -1)  # (B, 1280)
 
-        # Project
-        features = self.projector(features)    # (B, embed_dim)
-        features = self.bn(features)           # ADDED
+        # Projection
+        features = self.projector(features)  # (B, embed_dim)
+        features = self.bn(features)
         features = self.relu(features)
         features = self.dropout(features)
 
