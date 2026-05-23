@@ -1,158 +1,161 @@
 import pickle
 import os
 import torch
-from PIL import Image
+import numpy as np
 from torch.utils.data import Dataset, DataLoader
-import torchvision.transforms as transforms
+from torch.nn.utils.rnn import pack_padded_sequence
+import torch.nn as nn
+import torch.optim as optim
 
 from models.encoder import ImageEncoder
 from models.decoder import CaptionDecoder
 
-import torch.nn as nn
-import torch.optim as optim
-from torch.nn.utils.rnn import pack_padded_sequence
 
-
-# -------- Load data --------
+# ── Load preprocessed data ────────────────────────────────────────────────────
 with open("data/processed/train_pairs.pkl", "rb") as f:
     train_pairs = pickle.load(f)
-
 with open("data/processed/val_pairs.pkl", "rb") as f:
     val_pairs = pickle.load(f)
+with open("data/processed/word2idx.pkl", "rb") as f:
+    word2idx = pickle.load(f)
 
-print("Train size:", len(train_pairs))
-print("Sample:", train_pairs[0])
+# FIX 1: load real vocab size instead of hardcoding
+vocab_size = len(word2idx)
+print(f"Train size  : {len(train_pairs)}")
+print(f"Val size    : {len(val_pairs)}")
+print(f"Vocab size  : {vocab_size}")
+
+# FIX 2: load pre-extracted features from disk (avoids re-running EfficientNet)
+print("Loading image features from disk...")
+with open("data/processed/image_features.pkl", "rb") as f:
+    image_features = pickle.load(f)
+print(f"Features loaded for {len(image_features)} images.")
 
 
-# -------- Dataset --------
+# ── Dataset (uses cached features, not raw images) ────────────────────────────
 class FlickrDataset(Dataset):
-    def __init__(self, image_dir, pairs, transform=None):
-        self.image_dir = image_dir
-        self.pairs = pairs
-        self.transform = transform
+    def __init__(self, pairs, image_features):
+        # Filter out any pairs whose image has no extracted feature
+        self.pairs    = [(f, c) for f, c in pairs if f in image_features]
+        self.features = image_features
 
     def __len__(self):
         return len(self.pairs)
 
     def __getitem__(self, idx):
         img_name, caption = self.pairs[idx]
-
-        img_path = os.path.join(self.image_dir, img_name)
-        image = Image.open(img_path).convert("RGB")
-
-        if self.transform:
-            image = self.transform(image)
-
+        # Feature is a numpy (1280,) array — convert to tensor
+        feature = torch.tensor(self.features[img_name], dtype=torch.float32)
         caption = torch.tensor(caption, dtype=torch.long)
+        return feature, caption
 
-        return image, caption
 
-
-# -------- Collate Function --------
+# ── Collate (no image loading, just stack tensors) ────────────────────────────
 def collate_fn(batch):
-    images, captions = zip(*batch)
+    features, captions = zip(*batch)
+    features = torch.stack(features, 0)          # (B, 1280)
 
-    images = torch.stack(images, 0)
-
-    lengths = [len(cap) for cap in captions]
-    max_len = max(lengths)
-
-    padded = torch.zeros(len(captions), max_len, dtype=torch.long)
-
+    lengths  = [len(c) for c in captions]
+    padded   = torch.zeros(len(captions), max(lengths), dtype=torch.long)
     for i, cap in enumerate(captions):
         padded[i, :len(cap)] = cap
 
-    return images, padded, lengths   # 👈 keep lengths as list
+    return features, padded, lengths
 
 
-# -------- Transform --------
-transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize(
-        mean=[0.485, 0.456, 0.406],
-        std =[0.229, 0.224, 0.225]
-    )
-])
+# ── DataLoader ────────────────────────────────────────────────────────────────
+train_dataset = FlickrDataset(train_pairs, image_features)
+val_dataset   = FlickrDataset(val_pairs,   image_features)
+
+# FIX 3: smaller batch size for CPU; features are tiny so this is fast
+train_loader = DataLoader(train_dataset, batch_size=64,
+                          shuffle=True,  collate_fn=collate_fn)
+val_loader   = DataLoader(val_dataset,   batch_size=64,
+                          shuffle=False, collate_fn=collate_fn)
 
 
-# -------- DataLoader --------
-train_dataset = FlickrDataset("data/raw/Images", train_pairs, transform)
-
-train_loader = DataLoader(
-    train_dataset,
-    batch_size=32,
-    shuffle=True,
-    collate_fn=collate_fn
-)
-
-
-# -------- Model Setup --------
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-embed_dim = 256
+# ── Model setup ───────────────────────────────────────────────────────────────
+device     = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+embed_dim  = 256
 hidden_dim = 512
-vocab_size = 5000   # replace later with real vocab size
 
 encoder = ImageEncoder(embed_dim).to(device)
 decoder = CaptionDecoder(embed_dim, hidden_dim, vocab_size).to(device)
 
-criterion = nn.CrossEntropyLoss(ignore_index=0)
-
-optimizer = optim.Adam(
+criterion = nn.CrossEntropyLoss(ignore_index=word2idx["<PAD>"])
+optimizer  = optim.Adam(
     list(decoder.parameters()) + list(encoder.projector.parameters()),
     lr=1e-4
 )
+scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=2)
 
 
-# -------- Training --------
+# ── Training loop ─────────────────────────────────────────────────────────────
 num_epochs = 10
+best_val_loss = float("inf")
 
 for epoch in range(num_epochs):
+    # ── Train ──
     encoder.train()
     decoder.train()
+    train_loss = 0
 
-    total_loss = 0
+    for feats, caps, lengths in train_loader:
+        feats = feats.to(device)
+        caps  = caps.to(device)
 
-    for imgs, caps, lengths in train_loader:
+        # Project raw 1280-dim features → embed_dim via encoder projector
+        img_embed = encoder.projector(feats)        # (B, embed_dim)
 
-        imgs = imgs.to(device)
-        caps = caps.to(device)
-
-        # Forward pass
-        features = encoder(imgs)                     # (B, 256)
-        outputs = decoder(features, caps, lengths)   # packed output
-
-        # Targets (shifted)
-        targets = caps[:, 1:]
-
-        # Pack targets
-        targets = pack_padded_sequence(
-            targets,
-            [l - 1 for l in lengths],   # match decoder
-            batch_first=True,
-            enforce_sorted=False
+        outputs  = decoder(img_embed, caps, lengths)
+        targets  = pack_padded_sequence(
+            caps[:, 1:], [l - 1 for l in lengths],
+            batch_first=True, enforce_sorted=False
         )[0]
 
-        # Loss
         loss = criterion(outputs, targets)
-
-        # Backprop
         optimizer.zero_grad()
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(decoder.parameters(), max_norm=5.0)
         optimizer.step()
+        train_loss += loss.item()
 
-        total_loss += loss.item()
+    # ── Validate ──
+    encoder.eval()
+    decoder.eval()
+    val_loss = 0
 
-    avg_loss = total_loss / len(train_loader)
+    with torch.no_grad():
+        for feats, caps, lengths in val_loader:
+            feats    = feats.to(device)
+            caps     = caps.to(device)
+            img_embed = encoder.projector(feats)
+            outputs  = decoder(img_embed, caps, lengths)
+            targets  = pack_padded_sequence(
+                caps[:, 1:], [l - 1 for l in lengths],
+                batch_first=True, enforce_sorted=False
+            )[0]
+            val_loss += criterion(outputs, targets).item()
 
-    print(f"Epoch [{epoch+1}/{num_epochs}] Loss: {avg_loss:.4f}")
+    avg_train = train_loss / len(train_loader)
+    avg_val   = val_loss   / len(val_loader)
+    scheduler.step(avg_val)
 
+    print(f"Epoch [{epoch+1}/{num_epochs}]  "
+          f"Train Loss: {avg_train:.4f}  |  Val Loss: {avg_val:.4f}")
 
-# -------- Save model --------
-torch.save({
-    'encoder': encoder.state_dict(),
-    'decoder': decoder.state_dict()
-}, "model.pth")
+    # Save best model
+    if avg_val < best_val_loss:
+        best_val_loss = avg_val
+        os.makedirs("weights", exist_ok=True)
+        torch.save({
+            "encoder": encoder.state_dict(),
+            "decoder": decoder.state_dict(),
+            "word2idx": word2idx,
+            "embed_dim": embed_dim,
+            "hidden_dim": hidden_dim,
+            "vocab_size": vocab_size,
+        }, "weights/best_model.pth")
+        print(f"  --> Best model saved (val loss: {avg_val:.4f})")
 
-print("Model saved!")
+print("\nTraining complete!")
