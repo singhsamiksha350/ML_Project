@@ -21,7 +21,13 @@ def generate_caption(encoder, decoder, word2idx, idx2word, image):
     transform = get_transform()
     tensor = transform(image.convert("RGB")).unsqueeze(0)  # (1, 3, 224, 224)
     with torch.no_grad():
-        feat = encoder(tensor)                             # (1, 256)
+        # Match train.py exactly: backbone -> pool -> projector only.
+        # Do NOT call encoder(tensor) directly — that also runs bn/relu/dropout,
+        # which the decoder never saw during training (train.py only used
+        # encoder.projector(feats) on raw cached 1280-dim features).
+        raw = encoder.backbone(tensor)                     # (1, 1280, H, W)
+        raw = encoder.pool(raw).view(raw.size(0), -1)       # (1, 1280)
+        feat = encoder.projector(raw)                       # (1, 256)
         ids  = decoder.generate(
             feat,                                          # pass full (1, 256)
             start_token=word2idx["<START>"],
@@ -40,7 +46,8 @@ encoder, decoder, word2idx, idx2word = load_model()
 uploaded = st.file_uploader("Upload an image", type=["jpg", "jpeg", "png"])
 if uploaded:
     image = Image.open(uploaded)
-    st.image(image, use_column_width=True)
+    #st.image(image, use_column_width=True)
+    st.image(image, use_container_width=True)
     with st.spinner("Generating caption..."):
         caption = generate_caption(encoder, decoder, word2idx, idx2word, image)
     st.success(f"📝 **{caption}**")
