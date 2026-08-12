@@ -91,7 +91,7 @@ scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=2)
 
 
 # ── Training loop ─────────────────────────────────────────────────────────────
-num_epochs = 10
+num_epochs = 25
 best_val_loss = float("inf")
 
 for epoch in range(num_epochs):
